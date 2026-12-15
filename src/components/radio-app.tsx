@@ -496,8 +496,8 @@ export default function RadioApp() {
 
           {isIOS && (
             <p className="listening-tip">
-              On iPhone and iPad, keep this page open while listening. Audio may stop
-              if you switch apps or lock the screen.
+              <strong>Tip:</strong> You can lock your screen or switch apps and keep
+              listening. If the audio stops, come back here and tap Start Listening again.
             </p>
           )}
         </div>
