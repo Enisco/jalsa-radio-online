@@ -10,8 +10,8 @@ Web player for the Jalsa Nigeria live radio. Audio goes from OBS to a Stream (ge
 
 ```bash
 cp .env.example .env.local   # fill in the Stream values
-npm install
-npm run dev
+pnpm install
+pnpm dev
 ```
 
 ## Deploy
