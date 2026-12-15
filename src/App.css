@@ -228,6 +228,12 @@ p {
   background: #e7051f;
 }
 
+/* Shown only if the browser blocked sound */
+.unlock-audio-button {
+  display: block;
+  margin: 12px auto 0;
+}
+
 /* iPhone/iPad background-audio tip */
 .listening-tip {
   margin-top: 16px;

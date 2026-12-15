@@ -2,7 +2,6 @@
 
 import {
   CallingState,
-  ParticipantsAudio,
   StreamCall,
   StreamTheme,
   StreamVideo,
@@ -28,9 +27,30 @@ function detectIOS(): boolean {
 }
 const noSubscribe = () => () => {};
 
+// WebKit (Safari, and every browser on iPhone/iPad). Same test the Stream SDK
+// uses, plus iOS detection for Chrome/Firefox/Edge on iOS.
+function isWebKit(): boolean {
+  return detectIOS() || /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+}
+
 const JOIN_RETRY_BASE_MS = 5_000;
 const JOIN_RETRY_MAX_MS = 60_000;
 const RESTART_DELAY_MS = 3_000;
+// Keep showing LIVE this long after the audio level drops (pauses in speech).
+const LIVE_HOLD_MS = 2_000;
+const SILENCE_LEVEL = 5; // average frequency level below this counts as silence
+
+// iOS: play as media rather than "ambient" sound, so the ring/silent switch
+// doesn't mute Web Audio (Safari 16.4+; ignored elsewhere).
+function requestMediaAudioSession() {
+  const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
+  if (!session) return;
+  try {
+    session.type = "playback";
+  } catch {
+    // not supported
+  }
+}
 
 type Phase = "connecting" | "waiting" | "live" | "retrying" | "ended" | "error";
 type SessionStatus = { phase: Phase; audioStream?: MediaStream };
@@ -140,9 +160,25 @@ function AudioOnlyCall({ onStatus }: { onStatus: (s: SessionStatus) => void }) {
     reportStatus({ phase, audioStream: phase === "live" ? audioStream : undefined });
   }, [isLive, callingState, retryPending, audioStream]);
 
-  // Renders <audio> elements only; no video element, no video subscription.
-  return <ParticipantsAudio participants={remoteParticipants} />;
+  // Playback happens in RadioApp, from audio output unlocked in the user's tap.
+  // (The SDK's own audio elements start playing seconds after the tap, which
+  // iOS and some desktop browsers block as autoplay.) No video is rendered or
+  // subscribed to.
+  return null;
 }
+
+type AudioGraph = {
+  ctx: AudioContext;
+  /** Everything we play goes through here. */
+  gain: GainNode;
+  /**
+   * Stream played by the <audio> output element. Elsewhere the audio goes
+   * gain → dest → element. On WebKit it goes gain → speakers (the Stream
+   * SDK's proven Safari route) and the element plays this stream silently,
+   * which keeps iOS in media-playback mode (not muted by the silent switch).
+   */
+  dest: MediaStreamAudioDestinationNode | null;
+};
 
 export default function RadioApp() {
   const [isPlaying, setIsPlaying] = useState(false);
@@ -150,7 +186,19 @@ export default function RadioApp() {
   const [sessionKey, setSessionKey] = useState(0);
   const [visualizerOk, setVisualizerOk] = useState(false);
   const [levelHasAudio, setLevelHasAudio] = useState(false);
-  const audioContextRef = useRef<AudioContext | null>(null);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const graphRef = useRef<AudioGraph | null>(null);
+  // Whether the listener wants audio (between Start and Stop). Auto-resume
+  // must never restart audio after Stop.
+  const wantPlayingRef = useRef(false);
+  // Audible element. Started inside the user's tap, so no browser treats the
+  // later broadcast audio as autoplay. Being a playing media element also
+  // gives the page media status: lock-screen / notification controls and
+  // background playback where the OS allows it.
+  const outputElRef = useRef<HTMLAudioElement>(null);
+  // Muted element holding the remote stream: Chrome only delivers remote
+  // WebRTC audio to Web Audio while the stream is attached to a media element.
+  const sinkElRef = useRef<HTMLAudioElement>(null);
   const waveformRef = useRef<HTMLDivElement>(null);
   const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // false on the server, real value in the browser (no hydration mismatch)
@@ -172,52 +220,151 @@ export default function RadioApp() {
     setStatus(next);
   };
 
-  const start = () => {
-    // Create/resume the AudioContext inside the click so browsers allow it.
+  const ensureGraph = (): AudioGraph | null => {
+    if (graphRef.current) return graphRef.current;
     try {
-      audioContextRef.current ??= new AudioContext();
-      // Only trust the level meter once the context is actually running.
-      audioContextRef.current
-        .resume()
-        .then(() => setVisualizerOk(audioContextRef.current?.state === "running"))
-        .catch(() => setVisualizerOk(false));
+      const ctx = new AudioContext();
+      const gain = ctx.createGain();
+      gain.gain.value = 1;
+      const dest =
+        typeof ctx.createMediaStreamDestination === "function"
+          ? ctx.createMediaStreamDestination()
+          : null;
+      gain.connect(isWebKit() || !dest ? ctx.destination : dest);
+      graphRef.current = { ctx, gain, dest };
     } catch (err) {
-      console.warn("Audio visualisation unavailable:", err);
-      setVisualizerOk(false);
+      console.warn("Web Audio unavailable; playing the stream directly:", err);
+      graphRef.current = null;
     }
+    return graphRef.current;
+  };
+
+  // Must run inside a user gesture (tap/click/media key).
+  const startOutput = () => {
+    const out = outputElRef.current;
+    const graph = ensureGraph();
+    setVisualizerOk(!!graph);
+    if (graph) {
+      graph.ctx
+        .resume()
+        .then(() => setAudioBlocked(graph.ctx.state !== "running"))
+        .catch(() => setAudioBlocked(true));
+      if (graph.dest && out) {
+        out.srcObject = graph.dest.stream;
+        out.muted = false;
+        out.play().catch((err: DOMException) => {
+          if (err.name === "NotAllowedError") setAudioBlocked(true);
+        });
+      }
+    }
+  };
+
+  const start = () => {
+    wantPlayingRef.current = true;
+    requestMediaAudioSession();
+    setAudioBlocked(false);
+    startOutput();
     setStatus({ phase: "connecting" });
     setIsPlaying(true);
   };
 
+  // Fallback if a browser still refused sound (or the OS interrupted it):
+  // this tap is a fresh user gesture.
+  const unlockAudio = () => {
+    setAudioBlocked(false);
+    const graph = graphRef.current;
+    graph?.ctx
+      .resume()
+      .then(() => setAudioBlocked(graph.ctx.state !== "running"))
+      .catch(() => setAudioBlocked(true));
+    outputElRef.current?.play().catch(() => setAudioBlocked(true));
+  };
+
   const stop = () => {
+    wantPlayingRef.current = false;
     if (restartTimerRef.current) {
       clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
     }
     setIsPlaying(false);
+    setStatus({ phase: "connecting" }); // drops the stream: disconnects playback
     setLevelHasAudio(false);
-    audioContextRef.current?.suspend().catch(() => {});
+    setAudioBlocked(false);
+    for (const el of [outputElRef.current, sinkElRef.current]) {
+      if (!el) continue;
+      el.pause();
+      el.srcObject = null;
+    }
+    graphRef.current?.ctx.suspend().catch(() => {});
   };
 
-  // Drive the wave bars from the broadcaster's audio level.
+  // Connect the broadcaster's audio to the output and drive the wave bars.
   useEffect(() => {
-    const ctx = audioContextRef.current;
+    const sink = sinkElRef.current;
+    const out = outputElRef.current;
     const stream = status.audioStream;
-    if (!ctx || !stream) return;
+    if (!sink || !out || !stream) return;
 
+    sink.srcObject = stream;
+    sink.muted = true; // muted media can always play
+    sink.play().catch(() => {});
+
+    const graph = graphRef.current;
+    if (!graph) {
+      // No Web Audio: play the stream on the audible element directly.
+      out.srcObject = stream;
+      out.muted = false;
+      out.play().catch((err: DOMException) => {
+        if (err.name === "NotAllowedError") setAudioBlocked(true);
+      });
+      return () => {
+        sink.pause();
+        sink.srcObject = null;
+        out.pause();
+        out.srcObject = null;
+      };
+    }
+
+    const { ctx, gain } = graph;
     const source = ctx.createMediaStreamSource(stream);
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.8;
-    source.connect(analyser); // analysis only; playback is the <audio> element
+    source.connect(analyser);
+    source.connect(gain);
+
+    // The OS can suspend/interrupt audio (calls, Siri, backgrounding). Try to
+    // resume by ourselves; if the browser insists on a tap, show the button.
+    const tryResume = () => {
+      if (!wantPlayingRef.current) return;
+      if (out.srcObject && out.paused) {
+        out.play().catch(() => setAudioBlocked(true));
+      }
+      if (ctx.state === "running") {
+        if (!out.paused || !out.srcObject) setAudioBlocked(false);
+        return;
+      }
+      ctx
+        .resume()
+        .then(() => setAudioBlocked(ctx.state !== "running"))
+        .catch(() => setAudioBlocked(true));
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") tryResume();
+    };
+    ctx.addEventListener("statechange", tryResume);
+    document.addEventListener("visibilitychange", onVisible);
+
     const data = new Uint8Array(analyser.frequencyBinCount);
     const bars = Array.from(waveformRef.current?.children ?? []) as HTMLElement[];
-
+    let lastAudibleAt = -Infinity;
     let frame = 0;
     const tick = () => {
       analyser.getByteFrequencyData(data);
       const average = data.reduce((a, b) => a + b, 0) / data.length;
-      setLevelHasAudio(average > 5); // near-silence counts as no audio
+      const now = performance.now();
+      if (average > SILENCE_LEVEL) lastAudibleAt = now;
+      setLevelHasAudio(now - lastAudibleAt < LIVE_HOLD_MS);
       bars.forEach((bar, i) => {
         const intensity = data[i * 5] || average;
         bar.style.transform = `scaleY(${Math.max(0.2, intensity / 128)})`;
@@ -228,7 +375,13 @@ export default function RadioApp() {
 
     return () => {
       cancelAnimationFrame(frame);
+      ctx.removeEventListener("statechange", tryResume);
+      document.removeEventListener("visibilitychange", onVisible);
       source.disconnect();
+      sink.pause();
+      sink.srcObject = null;
+      // The output element keeps playing (silence) between streams, so media
+      // controls and background status survive reconnects.
       bars.forEach((bar) => (bar.style.transform = ""));
       setLevelHasAudio(false);
     };
@@ -237,15 +390,17 @@ export default function RadioApp() {
   useEffect(
     () => () => {
       if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-      audioContextRef.current?.close().catch(() => {});
-      audioContextRef.current = null; // a closed context can't be resumed
+      graphRef.current?.ctx.close().catch(() => {});
+      graphRef.current = null; // a closed context can't be resumed
     },
     [],
   );
 
-  // Lock-screen / notification controls (Media Session API).
+  // Lock-screen / notification / media-key controls (Media Session API).
+  // Handlers run from a user action, so starting audio there is allowed.
   const onMediaPlay = useEffectEvent(() => {
     if (!isPlaying) start();
+    else unlockAudio();
   });
   const onMediaStop = useEffectEvent(() => {
     if (isPlaying) stop();
@@ -256,12 +411,19 @@ export default function RadioApp() {
     ms.metadata = new MediaMetadata({
       title: "Jalsa Radio",
       artist: "Jalsa Nigeria · Live",
+      album: "Live broadcast",
       artwork: [{ src: "/logo.png", sizes: "474x474", type: "image/png" }],
     });
-    const actions: [MediaSessionAction, MediaSessionActionHandler][] = [
+    const actions: [MediaSessionAction, MediaSessionActionHandler | null][] = [
       ["play", () => onMediaPlay()],
       ["pause", () => onMediaStop()],
       ["stop", () => onMediaStop()],
+      // Live radio: no seeking or skipping.
+      ["seekbackward", null],
+      ["seekforward", null],
+      ["seekto", null],
+      ["previoustrack", null],
+      ["nexttrack", null],
     ];
     for (const [action, handler] of actions) {
       try {
@@ -326,6 +488,12 @@ export default function RadioApp() {
             {isPlaying ? "Stop Listening" : "Start Listening"}
           </button>
 
+          {isPlaying && audioBlocked && (
+            <button className="play-button unlock-audio-button" onClick={unlockAudio}>
+              Tap to hear audio
+            </button>
+          )}
+
           {isIOS && (
             <p className="listening-tip">
               On iPhone and iPad, keep this page open while listening. Audio may stop
@@ -334,6 +502,18 @@ export default function RadioApp() {
           )}
         </div>
 
+        {/* Playback elements: no controls, so they aren't visible. */}
+        <audio
+          ref={outputElRef}
+          playsInline
+          onPause={() => {
+            // Paused by the OS/browser (not by Stop): offer to resume.
+            if (wantPlayingRef.current && document.visibilityState === "visible") {
+              setAudioBlocked(true);
+            }
+          }}
+        />
+        <audio ref={sinkElRef} playsInline muted />
         {isPlaying && <RadioSession key={sessionKey} onStatus={handleStatus} />}
       </main>
     </StreamTheme>
