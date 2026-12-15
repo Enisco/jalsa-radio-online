@@ -25,3 +25,12 @@ dist-ssr
 
 .vite/
 .env
+# Next.js / Vercel
+.next/
+out/
+next-env.d.ts
+.vercel
+.env*.local
+*.tsbuildinfo
+
+/docs

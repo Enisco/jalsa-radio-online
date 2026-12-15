@@ -228,6 +228,14 @@ p {
   background: #e7051f;
 }
 
+/* iPhone/iPad background-audio tip */
+.listening-tip {
+  margin-top: 16px;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  color: #6b7280;
+}
+
 /* LIVE INDICATOR */
 .live-pill {
   background-color: #b91c1c;

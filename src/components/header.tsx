@@ -1,3 +1,4 @@
+import Image from "next/image";
 import jalsaMainLogo from "../assets/Jalsa_salana_logo.png";
 
 export default function HeaderCard() {
@@ -8,7 +9,7 @@ export default function HeaderCard() {
   return (
     <header className="main-header">
       <div className="header-content">
-        <img src={jalsaMainLogo} alt="Logo" className="site-logo" />
+        <Image src={jalsaMainLogo} alt="Jalsa Salana logo" className="site-logo" style={{ width: "auto" }} priority />
 
         <h1 className="site-title">{websiteTitle}</h1>
         <p className="site-subtitle">{websiteSubitle}</p>
