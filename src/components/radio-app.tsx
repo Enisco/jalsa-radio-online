@@ -29,6 +29,41 @@ const noSubscribe = () => () => {};
 
 // WebKit (Safari, and every browser on iPhone/iPad). Same test the Stream SDK
 // uses, plus iOS detection for Chrome/Firefox/Edge on iOS.
+// Android (and desktop Chrome-family) browsers only treat a page as playing
+// media (media notification, kept running in the background) while a normal,
+// file-based media element plays. The broadcast arrives as a WebRTC
+// MediaStream, which doesn't count, so on Samsung and other strict Android
+// builds the browser was suspended seconds after minimising. A looping,
+// inaudible clip played alongside keeps the page in the media-playing state.
+let keepAliveUrl: string | null = null;
+function getKeepAliveUrl(): string {
+  if (keepAliveUrl) return keepAliveUrl;
+  const rate = 8000;
+  const samples = rate * 10; // > 5 s, so Chrome treats it as real media
+  const buf = new ArrayBuffer(44 + samples * 2);
+  const v = new DataView(buf);
+  const text = (at: number, str: string) =>
+    [...str].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF");
+  v.setUint32(4, 36 + samples * 2, true);
+  text(8, "WAVE");
+  text(12, "fmt ");
+  v.setUint32(16, 16, true); // PCM chunk size
+  v.setUint16(20, 1, true); // PCM
+  v.setUint16(22, 1, true); // mono
+  v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true); // byte rate
+  v.setUint16(32, 2, true); // block align
+  v.setUint16(34, 16, true); // bits per sample
+  text(36, "data");
+  v.setUint32(40, samples * 2, true);
+  // ±1 of 32767: inaudible, but not digital silence (which some browsers
+  // treat as "not playing").
+  for (let i = 0; i < samples; i++) v.setInt16(44 + i * 2, i % 2 ? 1 : -1, true);
+  keepAliveUrl = URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+  return keepAliveUrl;
+}
+
 function isWebKit(): boolean {
   return detectIOS() || /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
 }
@@ -36,6 +71,9 @@ function isWebKit(): boolean {
 const JOIN_RETRY_BASE_MS = 5_000;
 const JOIN_RETRY_MAX_MS = 60_000;
 const RESTART_DELAY_MS = 3_000;
+// After a lost connection (network change, signal drop) start a fresh
+// session by ourselves, backing off 3 s → 60 s, until the listener stops.
+const RECOVER_MAX_MS = 60_000;
 // Keep showing LIVE this long after the audio level drops (pauses in speech).
 const LIVE_HOLD_MS = 2_000;
 const SILENCE_LEVEL = 5; // average frequency level below this counts as silence
@@ -199,22 +237,40 @@ export default function RadioApp() {
   // Muted element holding the remote stream: Chrome only delivers remote
   // WebRTC audio to Web Audio while the stream is attached to a media element.
   const sinkElRef = useRef<HTMLAudioElement>(null);
+  // Keeps Android/Chrome in the media-playing state (see getKeepAliveUrl).
+  const keepAliveElRef = useRef<HTMLAudioElement>(null);
   const waveformRef = useRef<HTMLDivElement>(null);
   const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recoverAttemptsRef = useRef(0);
   // false on the server, real value in the browser (no hydration mismatch)
   const isIOS = useSyncExternalStore(noSubscribe, detectIOS, () => false);
 
+  const scheduleRestart = (delay: number) => {
+    if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+    restartTimerRef.current = setTimeout(() => {
+      restartTimerRef.current = null;
+      if (wantPlayingRef.current) setSessionKey((k) => k + 1);
+    }, delay);
+  };
+
   const handleStatus = (next: SessionStatus) => {
+    if (next.phase === "live" || next.phase === "waiting") recoverAttemptsRef.current = 0;
+    if (next.phase === "error" && wantPlayingRef.current) {
+      // The connection is gone and the SDK gave up. Nobody sees an error on
+      // a locked phone, so reconnect by ourselves.
+      recoverAttemptsRef.current += 1;
+      setStatus(next);
+      scheduleRestart(
+        Math.min(RESTART_DELAY_MS * 2 ** (recoverAttemptsRef.current - 1), RECOVER_MAX_MS),
+      );
+      return;
+    }
     if (next.phase === "ended") {
       // A left call can't be rejoined: start a fresh session, which waits
       // for the broadcast to go live again.
       // The pause avoids a tight loop if a fresh session also ends at once.
       setStatus({ phase: "waiting" });
-      if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-      restartTimerRef.current = setTimeout(() => {
-        restartTimerRef.current = null;
-        setSessionKey((k) => k + 1);
-      }, RESTART_DELAY_MS);
+      scheduleRestart(RESTART_DELAY_MS);
       return;
     }
     setStatus(next);
@@ -240,7 +296,17 @@ export default function RadioApp() {
   };
 
   // Must run inside a user gesture (tap/click/media key).
+  const playKeepAlive = () => {
+    const ka = keepAliveElRef.current;
+    if (!ka || isWebKit()) return; // iOS/Safari keep playing without it
+    if (!ka.src) ka.src = getKeepAliveUrl();
+    ka.loop = true;
+    ka.muted = false; // muted media doesn't count as playing
+    ka.play().catch(() => {});
+  };
+
   const startOutput = () => {
+    playKeepAlive();
     const out = outputElRef.current;
     const graph = ensureGraph();
     setVisualizerOk(!!graph);
@@ -261,6 +327,7 @@ export default function RadioApp() {
 
   const start = () => {
     wantPlayingRef.current = true;
+    recoverAttemptsRef.current = 0;
     requestMediaAudioSession();
     setAudioBlocked(false);
     startOutput();
@@ -278,6 +345,7 @@ export default function RadioApp() {
       .then(() => setAudioBlocked(graph.ctx.state !== "running"))
       .catch(() => setAudioBlocked(true));
     outputElRef.current?.play().catch(() => setAudioBlocked(true));
+    playKeepAlive();
   };
 
   const stop = () => {
@@ -295,6 +363,7 @@ export default function RadioApp() {
       el.pause();
       el.srcObject = null;
     }
+    keepAliveElRef.current?.pause();
     graphRef.current?.ctx.suspend().catch(() => {});
   };
 
@@ -340,6 +409,8 @@ export default function RadioApp() {
       if (out.srcObject && out.paused) {
         out.play().catch(() => setAudioBlocked(true));
       }
+      const ka = keepAliveElRef.current;
+      if (ka?.src && ka.paused) ka.play().catch(() => {});
       if (ctx.state === "running") {
         if (!out.paused || !out.srcObject) setAudioBlocked(false);
         return;
@@ -395,6 +466,25 @@ export default function RadioApp() {
     },
     [],
   );
+
+  // Back online, or the listener returned to the page: don't wait out the
+  // backoff, reconnect now.
+  const reconnectNow = useEffectEvent(() => {
+    if (!wantPlayingRef.current || status.phase !== "error") return;
+    if (document.visibilityState !== "visible" && !navigator.onLine) return;
+    scheduleRestart(0);
+  });
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") reconnectNow();
+    };
+    window.addEventListener("online", reconnectNow);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.removeEventListener("online", reconnectNow);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
 
   // Lock-screen / notification / media-key controls (Media Session API).
   // Handlers run from a user action, so starting audio there is allowed.
@@ -461,7 +551,7 @@ export default function RadioApp() {
     else if (phase === "retrying")
       pill = { text: "Connection problem. Retrying...", className: "connecting" };
     else if (phase === "error")
-      pill = { text: "Couldn't connect. Stop and try again.", className: "error" };
+      pill = { text: "Connection lost. Reconnecting...", className: "error" };
     else if (!audible) pill = { text: "Waiting for audio...", className: "no-audio" };
     else pill = { text: "🔴 LIVE", className: "" };
   }
@@ -514,6 +604,7 @@ export default function RadioApp() {
           }}
         />
         <audio ref={sinkElRef} playsInline muted />
+        <audio ref={keepAliveElRef} playsInline loop preload="auto" />
         {isPlaying && <RadioSession key={sessionKey} onStatus={handleStatus} />}
       </main>
     </StreamTheme>
