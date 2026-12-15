@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   title: "Jalsa Nigeria Radio | Live Broadcasting",
   description:
     "Bringing the Jalsa Nigeria experience to you LIVE, anywhere you are in the world",
-  icons: { icon: "/logo.png" },
+  icons: { icon: { url: "/logo.png", type: "image/png" } },
 };
 
 export const viewport: Viewport = {
