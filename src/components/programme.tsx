@@ -23,6 +23,21 @@ const TICK_MS = 15_000;
 const OVERRIDE_POLL_MS = 30_000;
 // Jalsa itself starts with Day 1 (the first day is test transmissions).
 const JALSA_START_MS = PROGRAMME[1].items[0].startMs;
+// Off air for longer than this (overnight): show the big countdown.
+const LONG_GAP_MS = 60 * 60_000;
+
+// Development only: ?at=2026-12-18T17:45 previews the page at that WAT time.
+// (process.env.NODE_ENV is fixed at build time, so this is removed from
+// production builds.)
+const DEV_OFFSET_MS =
+  process.env.NODE_ENV !== "production" && typeof window !== "undefined"
+    ? (() => {
+        const at = new URLSearchParams(window.location.search).get("at");
+        const t = at ? Date.parse(`${at}:00+01:00`) : NaN;
+        return Number.isNaN(t) ? 0 : t - Date.now();
+      })()
+    : 0;
+const clockNow = () => Date.now() + DEV_OFFSET_MS;
 
 // ---------------------------------------------------------------------------
 // Clock + studio override
@@ -36,7 +51,59 @@ function subscribeClock(cb: () => void) {
   };
 }
 // Rounded, so the snapshot is stable between ticks. 0 on the server.
-const clockSnapshot = () => Math.floor(Date.now() / TICK_MS) * TICK_MS;
+const clockSnapshot = () => Math.floor(clockNow() / TICK_MS) * TICK_MS;
+
+// A separate one-second clock, used only by the countdown, so nothing else
+// (the player included) re-renders every second.
+function subscribeSecond(cb: () => void) {
+  const t = setInterval(cb, 1000);
+  return () => clearInterval(t);
+}
+const secondSnapshot = () => Math.floor(clockNow() / 1000) * 1000;
+
+function splitDuration(ms: number) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  return {
+    days: Math.floor(total / 86_400),
+    hours: Math.floor((total % 86_400) / 3600),
+    minutes: Math.floor((total % 3600) / 60),
+    seconds: total % 60,
+  };
+}
+
+/** Live countdown: days (if any), hours, minutes, seconds. */
+function Countdown({ target }: { target: number }) {
+  const now = useSyncExternalStore(subscribeSecond, secondSnapshot, () => 0);
+  if (!now) return <div className="countdown-units" aria-hidden />;
+  const { days, hours, minutes, seconds } = splitDuration(target - now);
+  const units: [number, string][] = [
+    ...(days ? [[days, days === 1 ? "day" : "days"] as [number, string]] : []),
+    [hours, hours === 1 ? "hour" : "hours"],
+    [minutes, minutes === 1 ? "minute" : "minutes"],
+    [seconds, seconds === 1 ? "second" : "seconds"],
+  ];
+  return (
+    <div className="countdown-units" role="timer" aria-live="off">
+      {units.map(([value, label]) => (
+        <span key={label.replace(/s$/, "")} className="countdown-unit">
+          <span className="countdown-number">{String(value).padStart(2, "0")}</span>
+          <span className="countdown-unit-label">{label}</span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** Compact "12:05" / "1:02:05" countdown for short gaps. */
+function ShortCountdown({ target }: { target: number }) {
+  const now = useSyncExternalStore(subscribeSecond, secondSnapshot, () => 0);
+  if (!now) return null;
+  const { days, hours, minutes, seconds } = splitDuration(target - now);
+  const h = days * 24 + hours;
+  const mm = String(minutes).padStart(h ? 2 : 1, "0");
+  const ss = String(seconds).padStart(2, "0");
+  return <span className="short-countdown">{h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`}</span>;
+}
 
 export function useProgrammeNow(): { now: number; state: NowState | null } {
   const now = useSyncExternalStore(subscribeClock, clockSnapshot, () => 0);
@@ -76,7 +143,7 @@ const KIND_LABEL: Record<ProgrammeItem["kind"], string> = {
   studio: "Studio",
   prayer: "Prayer",
   break: "Break",
-  test: "Test transmission",
+  test: "Test broadcast",
 };
 
 function TimeRange({ start, end }: { start: number; end: number }) {
@@ -132,13 +199,29 @@ function NowNext({ now, state }: { now: number; state: NowState }) {
     );
   }
 
+  // Off air until the next day's broadcast (e.g. after lights out).
+  const offAirLong =
+    !current && !!next && now >= JALSA_START_MS && next.startMs - now > LONG_GAP_MS;
+  const nextDay = next ? PROGRAMME.find((d) => d.date === next.date) : undefined;
+
   return (
     <section className="now-next" aria-label="Now and next">
       {now < JALSA_START_MS && !manual && (
         <div className="countdown">
           <p className="countdown-label">{EVENT_NAME} begins in</p>
-          <p className="countdown-value">{formatDuration(JALSA_START_MS - now)}</p>
+          <Countdown target={JALSA_START_MS} />
           <p className="countdown-meta">Friday 18 – Sunday 20 December 2026 · {EVENT_THEME}</p>
+        </div>
+      )}
+
+      {offAirLong && next && (
+        <div className="countdown">
+          <p className="countdown-label">Off air · Jalsa Radio is back in</p>
+          <Countdown target={next.startMs} />
+          <p className="countdown-meta">
+            {nextDay && `${nextDay.label}, ${nextDay.weekday} · `}
+            {formatWAT(next.startMs)} {TZ_LABEL} · {next.title}
+          </p>
         </div>
       )}
 
@@ -185,26 +268,25 @@ function NowNext({ now, state }: { now: number; state: NowState }) {
           )}
         </div>
       ) : (
-        now >= JALSA_START_MS && (
+        now >= JALSA_START_MS &&
+        !offAirLong && (
           <div className="now-card idle">
-            {next && next.startMs - now > 60 * 60_000 ? (
-              <>
-                <p className="now-label">Off air</p>
-                <p className="now-meta">
-                  Jalsa Radio is back at {formatWAT(next.startMs)} {TZ_LABEL}.
-                </p>
-              </>
-            ) : (
-              <>
-                <p className="now-label">Between programmes</p>
-                <p className="now-meta">Jalsa Radio is back shortly. Keep listening.</p>
-              </>
-            )}
+            <p className="now-label">Between programmes</p>
+            <p className="now-meta">
+              {next ? (
+                <>
+                  {next.title} starts in <ShortCountdown target={next.startMs} />. Keep
+                  listening.
+                </>
+              ) : (
+                "Jalsa Radio is back shortly. Keep listening."
+              )}
+            </p>
           </div>
         )
       )}
 
-      {(nextSegment || next) && (
+      {(nextSegment || next) && !offAirLong && (
         <div className="next-card">
           <p className="now-label">Up next</p>
           {nextSegment && current && (
@@ -273,8 +355,16 @@ function SegmentList({ segments, current }: { segments: Segment[]; current: Segm
 
 function Schedule({ now, state }: { now: number; state: NowState }) {
   const [picked, setPicked] = useState<number | null>(null);
+  const [showEarlier, setShowEarlier] = useState(false);
   const dayIndex = picked ?? defaultDayIndex(now);
   const day = PROGRAMME[dayIndex];
+  // On a day in progress, fold away what has ended so "now" is near the top.
+  const isToday = dayIndex === defaultDayIndex(now) && now >= day.items[0].startMs;
+  const earlier = isToday
+    ? day.items.filter((it) => itemStatus(it, now, state) === "ended")
+    : [];
+  const visible =
+    showEarlier || earlier.length < 2 ? day.items : day.items.filter((it) => !earlier.includes(it));
   const showLocal = formatLocal(day.items[0].startMs) !== null;
 
   return (
@@ -294,7 +384,10 @@ function Schedule({ now, state }: { now: number; state: NowState }) {
             role="tab"
             aria-selected={i === dayIndex}
             className={i === dayIndex ? "day-tab active" : "day-tab"}
-            onClick={() => setPicked(i)}
+            onClick={() => {
+              setPicked(i);
+              setShowEarlier(false);
+            }}
           >
             <span className="day-tab-label">{d.label}</span>
             <span className="day-tab-date">
@@ -304,8 +397,16 @@ function Schedule({ now, state }: { now: number; state: NowState }) {
         ))}
       </div>
 
+      {earlier.length >= 2 && (
+        <button className="show-earlier" onClick={() => setShowEarlier((v) => !v)}>
+          {showEarlier
+            ? "Hide earlier programmes"
+            : `Show ${earlier.length} earlier programmes`}
+        </button>
+      )}
+
       <ol className="schedule-list" role="tabpanel" aria-label={`${day.weekday} programme`}>
-        {day.items.map((item) => {
+        {visible.map((item) => {
           const status = itemStatus(item, now, state);
           const body = (
             <>

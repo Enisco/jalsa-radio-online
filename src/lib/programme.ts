@@ -58,14 +58,14 @@ const DAYS: DayInput[] = [
   {
     date: "2026-12-17",
     weekday: "Thursday",
-    label: "Test day",
+    label: "Jalsa Eve",
     items: [
       {
         start: "08:00",
         end: "23:00",
         kind: "test",
-        title: "Test transmissions",
-        note: "Jalsa Radio studios test their transmissions ahead of Jalsa Salana.",
+        title: "Test broadcasts",
+        note: "Jalsa Radio goes on air to test the broadcast ahead of Jalsa Salana. Tune in to check that it plays well on your device.",
       },
     ],
   },
@@ -176,7 +176,7 @@ const DAYS: DayInput[] = [
               "Bro. Abdussalam Rofeeq",
               "Bro. Ibrahim Sulaiman",
               "Sis. Zainab Kadiri-Lawal",
-              "Ayaturahman Timehin",
+              "Sis. Ayaturahman Timehin",
             ],
           },
         ],
@@ -760,11 +760,16 @@ export function getNowState(now: number, override: OnAirOverride): NowState {
   };
 }
 
-/** The programme day to open by default: today in Nigeria, else nearest. */
+/** The programme day to open by default: today in Nigeria (or, once
+ *  today's broadcast is over, the next day), else the nearest day. */
 export function defaultDayIndex(now: number): number {
   const today = new Intl.DateTimeFormat("en-CA", { timeZone: TIME_ZONE }).format(now);
   const idx = PROGRAMME.findIndex((d) => d.date === today);
-  if (idx >= 0) return idx;
+  if (idx >= 0) {
+    const items = PROGRAMME[idx].items;
+    const over = now >= Math.max(...items.map((it) => it.endMs));
+    return over && idx + 1 < PROGRAMME.length ? idx + 1 : idx;
+  }
   return now < EVENT_START_MS ? 0 : PROGRAMME.length - 1;
 }
 
