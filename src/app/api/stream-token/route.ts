@@ -1,5 +1,5 @@
-import { StreamClient } from "@stream-io/node-sdk";
 import { NextResponse } from "next/server";
+import { getStreamClient } from "../../../lib/stream-server";
 
 export const dynamic = "force-dynamic";
 
@@ -7,21 +7,12 @@ const TOKEN_TTL_SECONDS = 6 * 60 * 60;
 // Matches ids made by src/lib/listener-id.ts: "listener-" + UUID
 const LISTENER_ID = /^listener-[a-f0-9-]{36}$/;
 
-let client: StreamClient | null = null;
-function getClient() {
-  const apiKey = process.env.NEXT_PUBLIC_STREAM_API_KEY;
-  const secret = process.env.STREAM_API_SECRET;
-  if (!apiKey || !secret) return null;
-  client ??= new StreamClient(apiKey, secret);
-  return client;
-}
-
 /**
  * POST { userId } → { token }
  * Issues a short-lived token scoped to the one livestream call, as a viewer.
  */
 export async function POST(request: Request) {
-  const stream = getClient();
+  const stream = getStreamClient();
   const callId = process.env.NEXT_PUBLIC_STREAM_CALL_ID;
   if (!stream || !callId) {
     return NextResponse.json({ error: "Server not configured" }, { status: 500 });

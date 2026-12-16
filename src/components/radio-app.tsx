@@ -14,6 +14,7 @@ import {
 import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import { fetchStreamToken, getListenerId } from "../lib/listener-id";
 import HeaderCard from "./header";
+import ProgrammeGuide, { useProgrammeNow } from "./programme";
 
 const apiKey = process.env.NEXT_PUBLIC_STREAM_API_KEY ?? "";
 const callId = process.env.NEXT_PUBLIC_STREAM_CALL_ID ?? "";
@@ -220,6 +221,9 @@ type AudioGraph = {
 
 export default function RadioApp() {
   const [isPlaying, setIsPlaying] = useState(false);
+  const programme = useProgrammeNow();
+  const onAirTitle =
+    programme.state?.currentSegment?.title ?? programme.state?.current?.title ?? null;
   const [status, setStatus] = useState<SessionStatus>({ phase: "connecting" });
   const [sessionKey, setSessionKey] = useState(0);
   const [visualizerOk, setVisualizerOk] = useState(false);
@@ -486,6 +490,17 @@ export default function RadioApp() {
     };
   }, []);
 
+  // Lock-screen / notification title: what's on air now.
+  useEffect(() => {
+    if (!("mediaSession" in navigator) || typeof MediaMetadata === "undefined") return;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: onAirTitle ?? "Jalsa Radio",
+      artist: onAirTitle ? "Jalsa Radio · Jalsa Nigeria" : "Jalsa Nigeria · Live",
+      album: "Live broadcast",
+      artwork: [{ src: "/logo.png", sizes: "474x474", type: "image/png" }],
+    });
+  }, [onAirTitle]);
+
   // Lock-screen / notification / media-key controls (Media Session API).
   // Handlers run from a user action, so starting audio there is allowed.
   const onMediaPlay = useEffectEvent(() => {
@@ -498,12 +513,6 @@ export default function RadioApp() {
   useEffect(() => {
     if (!("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
-    ms.metadata = new MediaMetadata({
-      title: "Jalsa Radio",
-      artist: "Jalsa Nigeria · Live",
-      album: "Live broadcast",
-      artwork: [{ src: "/logo.png", sizes: "474x474", type: "image/png" }],
-    });
     const actions: [MediaSessionAction, MediaSessionActionHandler | null][] = [
       ["play", () => onMediaPlay()],
       ["pause", () => onMediaStop()],
@@ -606,6 +615,8 @@ export default function RadioApp() {
         <audio ref={sinkElRef} playsInline muted />
         <audio ref={keepAliveElRef} playsInline loop preload="auto" />
         {isPlaying && <RadioSession key={sessionKey} onStatus={handleStatus} />}
+
+        <ProgrammeGuide now={programme.now} state={programme.state} />
       </main>
     </StreamTheme>
   );
