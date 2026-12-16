@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import type { Audience } from "../app/api/on-air/route";
 import {
   PROGRAMME,
   TZ_LABEL,
@@ -12,6 +13,12 @@ import {
 } from "../lib/programme";
 
 const PASSWORD_KEY = "jalsa-radio:studio-password";
+
+// Bumped by every sign-in or on-air change, so a background refresh that
+// started earlier can't overwrite the newer state with an older one.
+// (Module-level: there is only one studio panel on the page.)
+let changeCount = 0;
+const REFRESH_MS = 15_000;
 
 const noSubscribe = () => () => {};
 const clock = () => Math.floor(Date.now() / 15_000) * 15_000;
@@ -35,9 +42,13 @@ async function send(password: string, id?: string | null) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(id === undefined ? { password } : { password, id }),
   });
-  const data = (await res.json().catch(() => ({}))) as { override?: OnAirOverride; error?: string };
+  const data = (await res.json().catch(() => ({}))) as {
+    override?: OnAirOverride;
+    audience?: Audience;
+    error?: string;
+  };
   if (!res.ok) throw new StudioError(data.error ?? "Something went wrong", res.status);
-  return data.override ?? null;
+  return { override: data.override ?? null, audience: data.audience ?? null };
 }
 
 export default function StudioControl() {
@@ -53,13 +64,15 @@ export default function StudioControl() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [picked, setPicked] = useState<number | null>(null);
-
+  const [audience, setAudience] = useState<Audience | null>(null);
   const run = async (pw: string, id?: string | null) => {
+    changeCount += 1;
     setBusy(true);
     setError(null);
     try {
       const next = await send(pw, id);
-      setOverride(next);
+      setOverride(next.override);
+      setAudience(next.audience);
       setPassword(pw);
       sessionStorage.setItem(PASSWORD_KEY, pw);
     } catch (e) {
@@ -73,6 +86,37 @@ export default function StudioControl() {
       setBusy(false);
     }
   };
+
+  // While signed in: refresh the listener count (and the on-air state, in
+  // case someone else changed it) every 15 seconds.
+  useEffect(() => {
+    if (!password) return;
+    let cancelled = false;
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      const startedAt = changeCount;
+      send(password)
+        .then((r) => {
+          if (cancelled || changeCount !== startedAt) return;
+          setOverride(r.override);
+          setAudience(r.audience);
+        })
+        .catch((e) => {
+          if (cancelled) return;
+          if (e instanceof StudioError && e.status === 401) {
+            setPassword(null);
+            sessionStorage.removeItem(PASSWORD_KEY);
+          }
+        });
+    };
+    const t = setInterval(refresh, REFRESH_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      cancelled = true;
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [password]);
 
   if (!password) {
     return (
@@ -118,6 +162,20 @@ export default function StudioControl() {
   return (
     <main className="studio">
       <h1 className="studio-heading">Jalsa Radio · Studio control</h1>
+
+      <section className="studio-audience" aria-live="polite">
+        <span className="studio-audience-number">{audience ? audience.listeners : "–"}</span>
+        <span className="studio-audience-label">
+          {audience?.listeners === 1 ? "person listening now" : "people listening now"}
+          <span className="studio-audience-meta">
+            {audience &&
+              (audience.live ? "Broadcast is live" : "Broadcast is not live (OBS not connected)")}
+            {audience && audience.connections > audience.listeners &&
+              ` · ${audience.connections} connections`}
+            {" · updates every 15 s"}
+          </span>
+        </span>
+      </section>
 
       <section className="studio-status">
         {forced ? (

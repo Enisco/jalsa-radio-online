@@ -823,3 +823,41 @@ details[open] > summary .expand-hint {
     white-space: nowrap;
   }
 }
+
+.studio-audience {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  background: #037c25;
+  color: white;
+  border-radius: 16px;
+  padding: 16px 20px;
+  margin-bottom: 12px;
+}
+.studio-audience-number {
+  font-size: 2.4rem;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.studio-audience-label {
+  display: flex;
+  flex-direction: column;
+  font-weight: 600;
+}
+.studio-audience-meta {
+  font-size: 0.78rem;
+  font-weight: 400;
+  opacity: 0.85;
+}
+.segment-time,
+.item-time > span {
+  white-space: nowrap;
+}
+.studio .schedule-note {
+  margin-top: 12px;
+}
+.studio-row .segment-time {
+  flex: 0 0 auto;
+  min-width: 64px;
+}
