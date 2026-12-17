@@ -20,7 +20,10 @@ import {
 } from "../lib/programme";
 
 const TICK_MS = 15_000;
-const OVERRIDE_POLL_MS = 30_000;
+// Only while the page is on screen and not connected to the broadcast (a
+// connected player gets the studio override from Stream, pushed live). Every
+// request counts against Vercel's monthly allowance, so keep this sparse.
+const OVERRIDE_POLL_MS = 60_000;
 // Jalsa itself starts with Day 1 (the first day is test transmissions).
 const JALSA_START_MS = PROGRAMME[1].items[0].startMs;
 // Off air for longer than this (overnight): show the big countdown.
@@ -105,17 +108,28 @@ function ShortCountdown({ target }: { target: number }) {
   return <span className="short-countdown">{h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`}</span>;
 }
 
-export function useProgrammeNow(): { now: number; state: NowState | null } {
+/**
+ * @param streamOverride the studio override as received over the listener's
+ *   Stream connection; undefined when not connected (then it's fetched).
+ */
+export function useProgrammeNow(streamOverride?: OnAirOverride): {
+  now: number;
+  state: NowState | null;
+} {
   const now = useSyncExternalStore(subscribeClock, clockSnapshot, () => 0);
-  const [override, setOverride] = useState<OnAirOverride>(null);
+  const [fetched, setFetched] = useState<OnAirOverride>(null);
+  const connected = streamOverride !== undefined;
+  const override = connected ? streamOverride : fetched;
 
   useEffect(() => {
+    if (connected) return;
     let cancelled = false;
     const load = () => {
+      if (document.visibilityState !== "visible") return;
       fetch("/api/on-air")
         .then((r) => (r.ok ? r.json() : null))
         .then((data: { override: OnAirOverride } | null) => {
-          if (!cancelled && data) setOverride(data.override);
+          if (!cancelled && data) setFetched(data.override);
         })
         .catch(() => {});
     };
@@ -130,7 +144,7 @@ export function useProgrammeNow(): { now: number; state: NowState | null } {
       clearInterval(t);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, []);
+  }, [connected]);
 
   return { now, state: now ? getNowState(now, override) : null };
 }

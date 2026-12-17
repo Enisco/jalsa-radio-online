@@ -14,6 +14,7 @@ import {
 import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import { fetchStreamToken, getListenerId } from "../lib/listener-id";
 import HeaderCard from "./header";
+import { parseOnAir, type OnAirOverride } from "../lib/programme";
 import ProgrammeGuide, { useProgrammeNow } from "./programme";
 
 const apiKey = process.env.NEXT_PUBLIC_STREAM_API_KEY ?? "";
@@ -99,7 +100,13 @@ type SessionStatus = { phase: Phase; audioStream?: MediaStream };
  * with a per-listener token from /api/stream-token. The SDK calls the token
  * provider again by itself when the token expires.
  */
-function RadioSession({ onStatus }: { onStatus: (s: SessionStatus) => void }) {
+function RadioSession({
+  onStatus,
+  onOnAir,
+}: {
+  onStatus: (s: SessionStatus) => void;
+  onOnAir: (o: OnAirOverride) => void;
+}) {
   const [session, setSession] = useState<{ client: StreamVideoClient; call: Call } | null>(null);
   const reportStatus = useEffectEvent(onStatus);
 
@@ -141,15 +148,29 @@ function RadioSession({ onStatus }: { onStatus: (s: SessionStatus) => void }) {
   return (
     <StreamVideo client={session.client}>
       <StreamCall call={session.call}>
-        <AudioOnlyCall onStatus={onStatus} />
+        <AudioOnlyCall onStatus={onStatus} onOnAir={onOnAir} />
       </StreamCall>
     </StreamVideo>
   );
 }
 
-function AudioOnlyCall({ onStatus }: { onStatus: (s: SessionStatus) => void }) {
+function AudioOnlyCall({
+  onStatus,
+  onOnAir,
+}: {
+  onStatus: (s: SessionStatus) => void;
+  onOnAir: (o: OnAirOverride) => void;
+}) {
   const call = useCall();
-  const { useIsCallLive, useCallCallingState, useRemoteParticipants } = useCallStateHooks();
+  const { useIsCallLive, useCallCallingState, useRemoteParticipants, useCallCustomData } =
+    useCallStateHooks();
+  // The studio's "now on air" setting, pushed live by Stream (no polling).
+  const onAirRaw = useCallCustomData()?.onAir;
+  const reportOnAir = useEffectEvent(onOnAir);
+  const onAirKey = JSON.stringify(onAirRaw ?? null);
+  useEffect(() => {
+    reportOnAir(parseOnAir(JSON.parse(onAirKey)));
+  }, [onAirKey]);
   const isLive = useIsCallLive();
   const callingState = useCallCallingState();
   const remoteParticipants = useRemoteParticipants();
@@ -221,7 +242,10 @@ type AudioGraph = {
 
 export default function RadioApp() {
   const [isPlaying, setIsPlaying] = useState(false);
-  const programme = useProgrammeNow();
+  // Studio override from the Stream connection while playing; undefined
+  // otherwise (the programme guide then fetches it).
+  const [streamOnAir, setStreamOnAir] = useState<OnAirOverride | undefined>(undefined);
+  const programme = useProgrammeNow(streamOnAir);
   const onAirTitle =
     programme.state?.currentSegment?.title ?? programme.state?.current?.title ?? null;
   const [status, setStatus] = useState<SessionStatus>({ phase: "connecting" });
@@ -359,6 +383,7 @@ export default function RadioApp() {
       restartTimerRef.current = null;
     }
     setIsPlaying(false);
+    setStreamOnAir(undefined);
     setStatus({ phase: "connecting" }); // drops the stream: disconnects playback
     setLevelHasAudio(false);
     setAudioBlocked(false);
@@ -614,7 +639,9 @@ export default function RadioApp() {
         />
         <audio ref={sinkElRef} playsInline muted />
         <audio ref={keepAliveElRef} playsInline loop preload="auto" />
-        {isPlaying && <RadioSession key={sessionKey} onStatus={handleStatus} />}
+        {isPlaying && (
+          <RadioSession key={sessionKey} onStatus={handleStatus} onOnAir={setStreamOnAir} />
+        )}
 
         <ProgrammeGuide now={programme.now} state={programme.state} />
       </main>

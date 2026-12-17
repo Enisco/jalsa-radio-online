@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
-import { findById, type OnAirOverride } from "../../../lib/programme";
+import { findById, parseOnAir, type OnAirOverride } from "../../../lib/programme";
 import { getRadioCall } from "../../../lib/stream-server";
 
 export const dynamic = "force-dynamic";
@@ -30,11 +30,7 @@ async function readOverride(): Promise<{
   if (!call) throw new Error("not configured");
   const res = await call.get();
   const custom = (res.call.custom ?? {}) as Record<string, unknown>;
-  const raw = custom.onAir as { id?: unknown; setAt?: unknown } | null | undefined;
-  const override =
-    raw && typeof raw.id === "string" && typeof raw.setAt === "number" && findById(raw.id)
-      ? { id: raw.id, setAt: raw.setAt }
-      : null;
+  const override = parseOnAir(custom.onAir);
 
   // Listeners join as "listener-<uuid>" (src/lib/listener-id.ts); the
   // broadcaster (OBS) and anyone else is not counted.

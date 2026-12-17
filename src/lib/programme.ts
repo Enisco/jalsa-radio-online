@@ -711,6 +711,13 @@ export function findById(id: string): { item: ProgrammeItem; segment?: Segment }
 /** Set from the studio page; overrides the clock. */
 export type OnAirOverride = { id: string; setAt: number } | null;
 
+/** Validates the override stored in the livestream call's custom data. */
+export function parseOnAir(raw: unknown): OnAirOverride {
+  if (!raw || typeof raw !== "object") return null;
+  const { id, setAt } = raw as { id?: unknown; setAt?: unknown };
+  return typeof id === "string" && typeof setAt === "number" && findById(id) ? { id, setAt } : null;
+}
+
 /** A studio override older than this is ignored (someone forgot to clear it). */
 export const OVERRIDE_MAX_AGE_MS = 3 * 60 * 60_000;
 
